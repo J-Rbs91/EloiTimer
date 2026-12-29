@@ -98,8 +98,10 @@
 
   // Construction/normalisation de la liste des taux et sélection du taux daté :
   // délégués au module pur partagé (voir sync-core.js).
-  const normalizeRates = (rates, legacyRate) => SC.normalizeRates(rates, legacyRate);
-  const sortRates = (list) => SC.sortRates(list);
+  // Déclarations de fonction : load() les appelle avant d'arriver ici, ce
+  // qu'une `const` interdit (zone morte temporelle).
+  function normalizeRates(rates, legacyRate) { return SC.normalizeRates(rates, legacyRate); }
+  function sortRates(list) { return SC.sortRates(list); }
 
   /** Taux applicable à une date "YYYY-MM-DD". */
   function rateForDate(dateStr) {
