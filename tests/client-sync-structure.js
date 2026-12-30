@@ -34,5 +34,5 @@ ok(app.includes("action: 'writeField', field: '__protocol_probe__'"), 'la config
 ok(app.includes("probe.error !== 'champ invalide'"), 'un ancien Apps Script est rejeté');
 ok(app.includes("clears.forEach((c) => enqueueOp(currentYear, c.month0, c.day, c.field, ''))"), 'Réinitialiser propage les effacements à la feuille partagée');
 console.log('\n• PWA — invalidation du cache');
-ok(sw.includes("const CACHE = 'eloitimer-v29';"), 'le cache PWA est incrémenté');
+ok(sw.includes("const CACHE = 'eloitimer-v30';"), 'le cache PWA est incrémenté');
 if (!process.exitCode) console.log(`\n✓ STRUCTURE CLIENT SYNC : ${passed} assertions OK.`);
