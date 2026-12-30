@@ -80,7 +80,7 @@ jobs:
           set -euo pipefail
           rm -rf _site
           mkdir -p _site
-          cp index.html styles.css app.js sw.js sync-core.js manifest.webmanifest _site/
+          cp index.html styles.css app.js sw.js sync-core.js view-model.js manifest.webmanifest _site/
           cp -R icons _site/
 
           # Refuse une allowlist devenue incomplète : les références locales de
@@ -90,6 +90,7 @@ jobs:
           test -s _site/app.js
           test -s _site/sw.js
           test -s _site/sync-core.js
+          test -s _site/view-model.js
           test -s _site/manifest.webmanifest
 
       - name: Configuration de Pages

@@ -24,189 +24,156 @@
 </head>
 <body>
   <header class="app-header">
-    <div class="brand">
-      <h1>Planning Eloi</h1>
-    </div>
-
-    <button id="settings-btn" type="button" class="settings-btn" title="Réglages" aria-label="Réglages">
-      <span class="gear" aria-hidden="true">⚙</span>
-      <span>Réglages</span>
+    <h1>Planning Eloi</h1>
+    <button id="settings-btn" type="button" class="btn">
+      <span aria-hidden="true">⚙</span> Réglages
     </button>
-
-    <div id="sync-status" class="sync-status hidden" aria-live="polite"></div>
+    <button id="sync-status" type="button" class="sync-status hidden" disabled></button>
   </header>
+
+  <!-- Annonces pour les lecteurs d'écran (saisie, mois, synchronisation). -->
+  <p id="live" class="sr-only" aria-live="polite" aria-atomic="true"></p>
 
   <!-- Bandeau discret de mise à jour PWA (caché par défaut). N'interrompt
        aucune saisie : l'utilisateur choisit quand actualiser. -->
   <div id="update-banner" class="update-banner hidden" role="status">
     <span>Une nouvelle version est prête.</span>
-    <button id="update-reload" type="button">Actualiser</button>
-    <button id="update-dismiss" type="button" class="ghost" aria-label="Ignorer">✕</button>
+    <button id="update-reload" type="button" class="btn">Actualiser</button>
+    <button id="update-dismiss" type="button" class="btn">Ignorer</button>
   </div>
 
-  <!-- Réglages : année, taux horaire et actions (caché par défaut) -->
-  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+  <main id="content"></main>
+
+  <dialog id="settings-modal" class="modal" aria-labelledby="settings-title">
     <div class="modal-card">
       <h2 id="settings-title">Réglages</h2>
-
-      <div class="controls">
-        <label class="control">
-          <span>Année</span>
-          <select id="year-select"></select>
-        </label>
-
-        <div class="control">
-          <span>Taux horaire</span>
-          <button id="rates-btn" type="button" class="rate-summary"
-                  title="Gérer les taux horaires et leur historique">
-            <span id="current-rate-display">—</span>
-            <span class="rate-summary-action">Gérer ›</span>
-          </button>
-        </div>
-
-        <div class="control actions">
-          <button id="share-btn" type="button" title="Synchroniser les données via une feuille Google">☁ Synchronisation</button>
-          <button id="export-btn" type="button" title="Exporter le mois affiché en CSV">Exporter CSV</button>
-          <button id="reset-btn" type="button" class="danger" title="Effacer les saisies de l'année affichée">Réinitialiser l'année</button>
-        </div>
+      <p class="field-label">Taux horaire</p>
+      <button id="rates-btn" type="button" class="btn rate-summary">
+        <span id="current-rate-display">—</span>
+        <span class="rate-summary-action">Gérer ›</span>
+      </button>
+      <button id="share-btn" type="button" class="btn wide">Synchronisation</button>
+      <button id="export-btn" type="button" class="btn wide">Exporter CSV</button>
+      <div class="danger-zone">
+        <button id="reset-btn" type="button" class="btn wide danger">Effacer les saisies de l’année</button>
       </div>
-
       <div class="modal-actions">
-        <span class="spacer"></span>
-        <button id="settings-close" type="button" class="ghost">Fermer</button>
+        <button id="settings-close" type="button" class="btn">Fermer</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- Fenêtre de configuration du partage (cachée par défaut) -->
-  <div id="share-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="share-title">
+  <dialog id="share-modal" class="modal" aria-labelledby="share-title">
     <div class="modal-card">
       <h2 id="share-title">Partage multi-appareils</h2>
       <p class="modal-intro">
         Connecte la PWA à <strong>ta feuille Google</strong> pour partager les données
         entre appareils, sans serveur. Suis la notice
-        <code>apps-script/README.md</code> pour obtenir l'URL <code>/exec</code>.
+        <code>apps-script/README.md</code> pour obtenir l’URL <code>/exec</code>.
       </p>
-
       <label class="modal-field">
-        <span>URL de l'application Web (lien secret)</span>
+        <span>URL de l’application Web (lien secret)</span>
         <input id="share-url" type="url" placeholder="https://script.google.com/macros/s/…/exec" />
       </label>
-
       <label class="modal-field">
         <span>Année représentée par la feuille</span>
         <select id="share-year"></select>
       </label>
-
-      <p id="share-feedback" class="modal-feedback"></p>
-
+      <p id="share-feedback" class="modal-feedback" role="status"></p>
+      <button id="share-save" type="button" class="btn primary wide">Tester &amp; enregistrer</button>
       <div class="modal-actions">
-        <button id="share-disable" type="button" class="ghost">Désactiver</button>
-        <span class="spacer"></span>
-        <button id="share-cancel" type="button" class="ghost">Annuler</button>
-        <button id="share-save" type="button">Tester &amp; enregistrer</button>
+        <button id="share-disable" type="button" class="btn">Désactiver</button>
+        <button id="share-cancel" type="button" class="btn">Annuler</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- Fenêtre de confirmation de réinitialisation (cachée par défaut) -->
-  <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
-    <div class="modal-card">
-      <h2 id="confirm-title">Réinitialiser l'année</h2>
-      <p class="modal-intro" id="confirm-message"></p>
-
-      <div class="modal-actions">
-        <span class="spacer"></span>
-        <button id="confirm-cancel" type="button" class="ghost">Annuler</button>
-        <button id="confirm-ok" type="button" class="danger">Effacer définitivement</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Gestion des taux horaires (historique daté, caché par défaut) -->
-  <div id="rates-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="rates-title">
+  <dialog id="rates-modal" class="modal" aria-labelledby="rates-title">
     <div class="modal-card">
       <h2 id="rates-title">Taux horaire</h2>
       <p class="modal-intro">
-        Indique un taux et la date à partir de laquelle il s'applique. Le taux
-        le plus récent reste en vigueur indéfiniment, jusqu'à ce que tu en
-        ajoutes un nouveau. Chaque journée est payée au taux en vigueur à sa date.
+        Indique un taux et la date à partir de laquelle il s’applique. Chaque journée
+        est payée au taux en vigueur à sa date.
       </p>
-
       <ul id="rates-list" class="rates-list"></ul>
-
-      <div class="rates-form">
-        <div class="rates-form-grid">
-          <label class="modal-field">
-            <span>Nouveau taux (€/h)</span>
-            <input id="rate-value" type="number" min="0" step="0.01" inputmode="decimal" placeholder="2,80" />
-          </label>
-          <label class="modal-field">
-            <span>À partir du</span>
-            <input id="rate-from" type="date" />
-          </label>
-        </div>
-        <p id="rates-feedback" class="modal-feedback"></p>
-        <button id="rate-add" type="button">Ajouter ce taux</button>
+      <div class="rates-form-grid">
+        <label class="modal-field">
+          <span>Nouveau taux (€/h)</span>
+          <input id="rate-value" type="number" min="0" step="0.01" inputmode="decimal" placeholder="2,80" />
+        </label>
+        <label class="modal-field">
+          <span>À partir du</span>
+          <input id="rate-from" type="date" />
+        </label>
       </div>
-
+      <p id="rates-feedback" class="modal-feedback" role="status"></p>
+      <button id="rate-add" type="button" class="btn primary wide">Ajouter ce taux</button>
       <div class="modal-actions">
-        <span class="spacer"></span>
-        <button id="rates-close" type="button" class="ghost">Fermer</button>
+        <button id="rates-close" type="button" class="btn">Fermer</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- Sélecteur d'horaire maison (remplace le picker natif, caché par défaut) -->
-  <div id="time-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="time-title">
-    <div class="modal-card time-card">
+  <!-- Sélecteur d'horaire maison (remplace le picker natif) -->
+  <dialog id="time-modal" class="modal" aria-labelledby="time-title" aria-describedby="time-subtitle time-warning">
+    <form id="time-form" class="modal-card time-card">
       <h2 id="time-title">Horaire</h2>
       <p class="modal-intro" id="time-subtitle"></p>
-
       <div class="time-picker">
         <label class="time-col">
           <span>Heures</span>
-          <select id="time-hours" aria-label="Heures"></select>
+          <select id="time-hours"></select>
         </label>
         <span class="time-colon" aria-hidden="true">:</span>
         <label class="time-col">
           <span>Minutes</span>
-          <select id="time-minutes" aria-label="Minutes"></select>
+          <select id="time-minutes"></select>
         </label>
       </div>
-
-      <div class="modal-actions time-actions">
-        <button id="time-clear" type="button" class="ghost">Effacer</button>
-        <span class="spacer"></span>
-        <button id="time-cancel" type="button" class="ghost">Annuler</button>
-        <button id="time-confirm" type="button">Valider</button>
+      <button id="time-now" type="button" class="btn wide">Maintenant</button>
+      <div class="time-preview" aria-live="polite" aria-atomic="true">
+        <p id="time-preview-text"></p>
+        <p id="time-preview-alert" class="time-alert"></p>
       </div>
-    </div>
-  </div>
+      <p id="time-warning" class="time-alert"></p>
+      <button id="time-confirm" type="submit" class="btn primary wide big">Valider</button>
+      <div class="modal-actions">
+        <button id="time-clear" type="button" class="btn">Effacer</button>
+        <button id="time-cancel" type="button" class="btn">Annuler</button>
+      </div>
+    </form>
+  </dialog>
 
-  <!-- Résolution de conflit multi-appareils (cachée par défaut) -->
-  <div id="conflict-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="conflict-title">
+  <dialog id="conflict-modal" class="modal" aria-labelledby="conflict-title">
     <div class="modal-card">
       <h2 id="conflict-title">Conflit de synchronisation</h2>
       <p class="modal-intro">
-        Cette valeur a été modifiée sur un autre appareil pendant que tu la
-        modifiais ici. Choisis la version à conserver — rien n'est écrasé
-        automatiquement.
+        Cette valeur a été modifiée sur un autre appareil. Choisis la version à
+        conserver : rien n’est écrasé automatiquement.
       </p>
       <ul id="conflict-list" class="conflict-list"></ul>
       <div class="modal-actions">
-        <span class="spacer"></span>
-        <button id="conflict-close" type="button" class="ghost">Fermer</button>
+        <button id="conflict-close" type="button" class="btn">Fermer</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <nav class="tabs" id="tabs" aria-label="Onglets des mois"></nav>
-
-  <main id="content"></main>
+  <!-- Dernière dans le document : elle s'ouvre par-dessus les autres. -->
+  <dialog id="confirm-modal" class="modal" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <div class="modal-card">
+      <h2 id="confirm-title">Confirmer</h2>
+      <p class="modal-intro" id="confirm-message"></p>
+      <button id="confirm-extra" type="button" class="btn wide" hidden></button>
+      <div class="modal-actions">
+        <button id="confirm-cancel" type="button" class="btn">Annuler</button>
+        <button id="confirm-ok" type="button" class="btn danger-fill">Confirmer</button>
+      </div>
+    </div>
+  </dialog>
 
   <!-- Fonctions pures partagées (chargées avant app.js) -->
   <script src="sync-core.js"></script>
+  <script src="view-model.js"></script>
   <script src="app.js"></script>
   <script>
     // Enregistrement du service worker (PWA / hors-ligne) avec prise en charge

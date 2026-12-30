@@ -22,19 +22,27 @@
   // peut pas fonctionner. Plutôt que d'échouer en silence et de rester bloquée
   // sur l'écran de démarrage, on RÉPARE : purge des caches, désinscription du
   // service worker, puis un seul rechargement (garde anti-boucle en sessionStorage).
-  if (!window.EloiSync) {
+  if (!window.EloiSync || !window.EloiView) {
     try {
-      if (!sessionStorage.getItem('eloi-selfheal')) {
-        sessionStorage.setItem('eloi-selfheal', '1');
-        const clearCaches = (typeof caches !== 'undefined' && caches.keys)
-          ? caches.keys().then((ks) => Promise.all(ks.map((k) => caches.delete(k)))).catch(() => {})
-          : Promise.resolve();
-        clearCaches.then(() => {
-          if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
-            return navigator.serviceWorker.getRegistrations()
-              .then((rs) => Promise.all(rs.map((r) => r.unregister()))).catch(() => {});
-          }
-        }).finally(() => location.reload());
+      const main = typeof document !== 'undefined' && document.getElementById('content');
+      if (main) main.textContent = 'Mise à jour incomplète. Reconnecte-toi puis rouvre l’application.';
+      // Ne purger le cache que si le serveur répond : sinon on priverait de
+      // l'application jusqu'au retour du réseau. L'URL unique contourne le cache.
+      if (navigator.onLine !== false && !sessionStorage.getItem('eloi-selfheal')) {
+        fetch(`index.html?probe=${Date.now()}`, { cache: 'no-store' }).then((resp) => {
+          if (!resp.ok) return undefined;
+          sessionStorage.setItem('eloi-selfheal', '1');
+          const clearCaches = (typeof caches !== 'undefined' && caches.keys)
+            ? caches.keys().then((ks) => Promise.all(ks.map((k) => caches.delete(k)))).catch(() => {})
+            : Promise.resolve();
+          return clearCaches.then(() => {
+            if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+              return navigator.serviceWorker.getRegistrations()
+                .then((rs) => Promise.all(rs.map((r) => r.unregister()))).catch(() => {});
+            }
+            return undefined;
+          }).finally(() => location.reload());
+        }).catch(() => {});
       }
     } catch (e) { /* dernier recours : abandon propre */ }
     return; // on n'exécute pas le reste avec un module manquant
@@ -42,6 +50,7 @@
 
   // Fonctions pures partagées (sync-core.js, chargé avant app.js).
   const SC = window.EloiSync;
+  const V = window.EloiView;           // fonctions pures de l'écran (view-model.js)
   // Chargement OK : on lève la garde pour qu'une panne future puisse re-réparer.
   try { sessionStorage.removeItem('eloi-selfheal'); } catch (e) { /* ignore */ }
 
@@ -79,6 +88,9 @@
   let state = load();
   let currentYear = new Date().getFullYear();
   let currentMonth = new Date().getMonth(); // 0-11, ou -1 pour le récap
+  let lastMonth = currentMonth;  // mois retrouvé en quittant le récap
+  let followedDay = '';          // jour réel suivi par l'affichage
+  let lastStatusKind = '';       // dernier statut de synchro affiché
 
   function load() {
     try {
@@ -484,35 +496,38 @@
   function setSyncStatus(kind, text) {
     const elStatus = document.getElementById('sync-status');
     if (!elStatus) return;
-    if (!syncEnabled()) { elStatus.classList.add('hidden'); return; }
-    elStatus.classList.remove('hidden');
+    const alarming = (k) => k === 'off' || k === 'conflict';
+    // N'annoncer que les changements utiles : la relève périodique reste muette.
+    // « Synchronisation… » est transitoire : elle ne change pas l'état annoncé.
+    if (kind !== 'sync') {
+      if (kind !== lastStatusKind && (alarming(kind) || alarming(lastStatusKind))) announce(text);
+      lastStatusKind = kind;
+    }
     elStatus.className = 'sync-status ' + kind;
-    elStatus.textContent = text;
-    elStatus.onclick = null;
+    elStatus.textContent = kind === 'conflict' ? `${text} ›` : text;
+    elStatus.disabled = kind !== 'conflict';
   }
 
-  /** Statut CALCULÉ à partir de l'outbox, de l'état réseau et des conflits. */
   function renderSyncStatus(forceKind, forceText) {
     const elStatus = document.getElementById('sync-status');
     if (!elStatus) return;
     if (!syncEnabled()) { elStatus.classList.add('hidden'); return; }
     if (forceKind) { setSyncStatus(forceKind, forceText); return; }
-    elStatus.classList.remove('hidden');
-    const st = SC.computeSyncStatus({
+    let st = SC.computeSyncStatus({
       outbox: outboxForYear(),
       isFlushing: isFlushing || isSyncing,
       online: (typeof navigator.onLine === 'boolean') ? navigator.onLine : true,
       justSaved: Date.now() < justSavedUntil,
       error: lastError,
     });
-    elStatus.className = 'sync-status ' + st.kind;
-    elStatus.textContent = st.text;
-    elStatus.onclick = st.kind === 'conflict' ? openConflictModal : null;
+    const unsent = [new Date().getFullYear(), currentYear].find(yearUnsent);
+    if (st.kind === 'ok' && unsent) st = { kind: 'off', text: `Feuille ${syncedYear()} · ${unsent} non envoyée` };
+    setSyncStatus(st.kind, st.text);
   }
 
   function isEditingTime() {
     const modal = document.getElementById('time-modal');
-    return !!(modal && !modal.classList.contains('hidden'));
+    return !!(modal && modal.open);
   }
 
   function startPolling() {
@@ -543,44 +558,32 @@
   }
 
   // ---- Résolution de conflit multi-appareils ----------------------------
-  const isConflictModalOpen = () =>
-    !document.getElementById('conflict-modal').classList.contains('hidden');
-
+  const isConflictModalOpen = () => !!document.getElementById('conflict-modal').open;
   function openConflictModal() {
     if (!outbox.some((o) => o.conflict)) return;
     renderConflictList();
-    document.getElementById('conflict-modal').classList.remove('hidden');
+    document.getElementById('conflict-modal').showModal();
   }
   function closeConflictModal() {
-    document.getElementById('conflict-modal').classList.add('hidden');
+    if (isConflictModalOpen()) document.getElementById('conflict-modal').close();
   }
 
   function conflictChoice(who, val, onClick) {
-    const b = el('button', 'conflict-choice');
-    b.type = 'button';
-    const w = el('span', 'who'); w.textContent = who;
-    const v = el('span', 'val'); v.textContent = val || '(vide)';
-    b.appendChild(w); b.appendChild(v);
-    b.addEventListener('click', onClick);
-    return b;
+    return button(`${who} : ${val || '(vide)'}`, 'btn conflict-choice', onClick);
   }
 
   function renderConflictList() {
     const list = document.getElementById('conflict-list');
     if (!list) return;
-    list.innerHTML = '';
+    list.replaceChildren();
     const conflicts = outbox.filter((o) => o.conflict);
     if (!conflicts.length) { closeConflictModal(); return; }
     conflicts.forEach((op) => {
       const li = el('li', 'conflict-item');
-      const where = el('div', 'conflict-where');
       const label = op.field === 'dep' ? 'Départ' : 'Arrivée';
-      where.textContent = `${pad2(op.day)}/${pad2(op.month)}/${op.year} · ${label}`;
-      li.appendChild(where);
-      const choices = el('div', 'conflict-choices');
-      choices.appendChild(conflictChoice('Conserver ma valeur', op.value, () => resolveConflict(op, 'mine')));
-      choices.appendChild(conflictChoice('Conserver la valeur synchronisée', op.conflict.serverValue, () => resolveConflict(op, 'server')));
-      li.appendChild(choices);
+      li.appendChild(el('p', 'conflict-where', `${longDate(op.year, op.month - 1, op.day)} ${op.year} · ${label}`));
+      li.appendChild(conflictChoice('Ce téléphone', op.value, () => resolveConflict(op, 'mine')));
+      li.appendChild(conflictChoice('Feuille', op.conflict.serverValue, () => resolveConflict(op, 'server')));
       list.appendChild(li);
     });
   }
@@ -611,15 +614,6 @@
     renderConflictList();
     renderSyncStatus();
     scheduleSync(0);
-  }
-
-  function setupConflictModal() {
-    const modal = document.getElementById('conflict-modal');
-    document.getElementById('conflict-close').addEventListener('click', closeConflictModal);
-    modal.addEventListener('click', (e) => { if (e.target === modal) closeConflictModal(); });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeConflictModal();
-    });
   }
 
   // ---- Clés & calculs ----------------------------------------------------
@@ -677,228 +671,390 @@
   // =======================================================================
   //  Rendu
   // =======================================================================
-  const tabsEl = document.getElementById('tabs');
   const contentEl = document.getElementById('content');
 
-  function renderTabs() {
-    tabsEl.innerHTML = '';
-    MONTHS.forEach((name, idx) => {
-      const btn = document.createElement('button');
-      btn.className = 'tab' + (idx === currentMonth ? ' active' : '');
-      btn.textContent = name;
-      btn.addEventListener('click', () => {
-        currentMonth = idx;
-        renderTabs();
-        renderContent();
-      });
-      tabsEl.appendChild(btn);
-    });
+  const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+  const longDate = (year, month, day) =>
+    `${WEEKDAYS[new Date(year, month, day).getDay()]} ${day === 1 ? '1er' : day} ${MONTHS[month].toLowerCase()}`;
+  const shortDay = (year, month, day) =>
+    `${cap(WEEKDAYS[new Date(year, month, day).getDay()].slice(0, 3))} ${day}`;
+  const partsOf = (key) => {
+    const [year, month, day] = key.split('-').map(Number);
+    return { year, month: month - 1, day };
+  };
+  const yearUnsent = (year) => syncEnabled() && year !== syncedYear();
+  const nowText = () => { const n = new Date(); return `${pad2(n.getHours())}:${pad2(n.getMinutes())}`; };
+  // Synchronisation désactivée : un conflit resté en file n'a plus de sens.
+  const conflictCells = () => new Set(outbox.filter((o) => o.conflict && syncEnabled())
+    .map((o) => `${dayKey(o.year, o.month - 1, o.day)}-${o.field}`));
+  const incompleteLabel = (n) => (n === 1 ? '1 jour incomplet' : `${n} jours incomplets`);
 
-    const recap = document.createElement('button');
-    recap.className = 'tab recap' + (currentMonth === -1 ? ' active' : '');
-    recap.textContent = 'Récap mensuel';
-    recap.addEventListener('click', () => {
-      currentMonth = -1;
-      renderTabs();
-      renderContent();
-    });
-    tabsEl.appendChild(recap);
+  function announce(text) {
+    const live = document.getElementById('live');
+    if (live) live.textContent = text;
+  }
+
+  /** Au changement de jour, le mois affiché suit s'il était le mois courant. */
+  function followDay() {
+    const today = todayKey();
+    if (followedDay && followedDay !== today) {
+      const was = partsOf(followedDay);
+      if (currentMonth === was.month && currentYear === was.year) {
+        const now = new Date();
+        currentYear = now.getFullYear();
+        currentMonth = now.getMonth();
+      }
+    }
+    followedDay = today;
   }
 
   function renderContent() {
-    contentEl.innerHTML = '';
-    contentEl.appendChild(currentMonth === -1 ? buildRecap() : buildMonth(currentMonth));
+    const focused = document.activeElement && document.activeElement.dataset
+      ? document.activeElement.dataset.key : '';
+    followDay();
+    if (currentMonth === -1) contentEl.replaceChildren(buildRecap());
+    else {
+      const now = new Date();
+      const isCurrent = currentYear === now.getFullYear() && currentMonth === now.getMonth();
+      contentEl.replaceChildren(isCurrent ? buildToday() : buildBackToToday(), buildMonth(currentYear, currentMonth));
+    }
+    // Restaurer sans faire défiler : un rendu distant ne doit pas déplacer l'écran.
+    if (focused && !focusKey(focused, true)) focusTitle();
+    renderSyncStatus();
   }
 
-  // ---- Vue d'un mois -----------------------------------------------------
-  function buildMonth(month) {
-    const panel = el('section', 'panel');
-    const totals = monthTotals(currentYear, month);
+  function focusKey(key, preventScroll) {
+    const target = contentEl.querySelector(`[data-key="${key}"]`);
+    if (!target || target.disabled) return null;
+    target.focus({ preventScroll: !!preventScroll });
+    return target;
+  }
+
+  /** Repli quand l'élément qui avait le focus n'existe plus. */
+  const focusTitle = () => focusKey('title', true);
+
+  function yearWarning(year) {
+    const box = el('div', 'alert');
+    box.appendChild(el('p', null,
+      `${year} n’est pas envoyée à la feuille (réglée sur ${syncedYear()}). Les saisies restent sur ce ` +
+      `téléphone, et connecter une feuille ${year} les remplacerait.`));
+    box.appendChild(button('Réglages de synchronisation', 'btn', openShareModal));
+    return box;
+  }
+
+  // ---- Carte du jour -----------------------------------------------------
+  /** « comptée 09:00 » / « compté 18:00 » */
+  const countedNote = (field, value) => (value
+    ? V.previewTime({ arr: field === 'arr' ? value : '', dep: field === 'dep' ? value : '', field, rate: 0 })
+      .text.replace(/^(Arrivée|Départ) /, '')
+    : '');
+
+  function todayTile(year, month, day, field, conflicted) {
+    const value = getEntry(year, month, day)[field] || '';
+    const key = `${dayKey(year, month, day)}-${field}`;
+    const conflict = conflicted.has(key);
+    const note = conflict ? 'À vérifier' : countedNote(field, value);
+    const tile = timeButton(year, month, day, field, conflict ? 'tile conflict' : 'tile', conflicted, `tile-${key}`);
+    if (!conflict && note) tile.setAttribute('aria-label', `${tile.getAttribute('aria-label')}, ${note}`);
+    tile.replaceChildren(
+      el('span', 'tile-label', field === 'arr' ? 'Arrivée' : 'Départ'),
+      el('span', 'tile-time', value || '--:--'),
+      el('span', 'tile-note', note));
+    return tile;
+  }
+
+  function buildToday() {
     const now = new Date();
+    const year = now.getFullYear();
+    const month = now.getMonth();
+    const day = now.getDate();
+    const key = dayKey(year, month, day);
+    const card = el('section', 'card today');
+    card.setAttribute('aria-labelledby', 'today-title');
+    const title = el('h2', 'card-title', `Aujourd’hui · ${longDate(year, month, day)}`);
+    title.id = 'today-title';
+    card.appendChild(title);
 
-    // Bandeau de synthèse
-    const bar = el('div', 'summary-bar');
-    bar.innerHTML = `<div class="title">${MONTHS[month]} ${currentYear}</div>`;
-    const totalsBox = el('div', 'totals');
-    totalsBox.appendChild(totalBox('Total heures', fmtHours(totals.hours)));
-    totalsBox.appendChild(totalBox('Total à payer', fmtEuro(totals.amount)));
-    bar.appendChild(totalsBox);
-    panel.appendChild(bar);
-
-    // Tableau
-    const wrap = el('div', 'table-wrap');
-    const table = document.createElement('table');
-    table.innerHTML = `
-      <thead>
-        <tr>
-          <th>Date</th>
-          <th>Jour</th>
-          <th>Arrivée</th>
-          <th>Départ</th>
-          <th class="num">Heures</th>
-          <th class="num">Montant (€)</th>
-        </tr>
-      </thead>`;
-
-    const tbody = document.createElement('tbody');
-    const n = daysInMonth(currentYear, month);
-
-    for (let day = 1; day <= n; day++) {
-      const date = new Date(currentYear, month, day);
-      const dow = date.getDay();
-      const isWeekend = dow === 0 || dow === 6;
-      const entry = getEntry(currentYear, month, day);
-      const hours = computeHours(entry.arr, entry.dep);
-
-      const tr = document.createElement('tr');
-      if (isWeekend) tr.classList.add('weekend');
-      if (
-        day === now.getDate() &&
-        month === now.getMonth() &&
-        currentYear === now.getFullYear()
-      ) {
-        tr.classList.add('today');
+    if (!V.isWorkday(key)) card.appendChild(el('p', 'card-note', 'Week-end, pas de saisie.'));
+    else {
+      const entry = getEntry(year, month, day);
+      const conflicted = conflictCells();
+      const tiles = el('div', 'tiles');
+      tiles.appendChild(todayTile(year, month, day, 'arr', conflicted));
+      tiles.appendChild(todayTile(year, month, day, 'dep', conflicted));
+      card.appendChild(tiles);
+      const status = V.dayState(entry);
+      if (conflicted.has(`${key}-arr`) || conflicted.has(`${key}-dep`)) {
+        card.appendChild(button('Résoudre le conflit', 'btn primary big', openConflictModal, 'today-action'));
+      } else if (status === 'done') {
+        const hours = computeHours(entry.arr, entry.dep);
+        card.appendChild(el('p', 'card-result', `${fmtHours(hours)} h · ${fmtEuro(hours * rateForDay(year, month, day))}`));
+        card.appendChild(el('p', 'card-note', 'Journée complète'));
+      } else {
+        const field = status === 'arr' ? 'dep' : 'arr';
+        if (status === 'dep') card.appendChild(el('p', 'card-note', 'Arrivée manquante'));
+        card.appendChild(button(field === 'arr' ? 'Noter mon arrivée' : 'Noter mon départ', 'btn primary big',
+          () => openTimePicker(year, month, day, field, 'today-action'), 'today-action'));
       }
-
-      tr.appendChild(td(`${pad2(day)}/${pad2(month + 1)}/${currentYear}`));
-      tr.appendChild(td(WEEKDAYS[dow], 'day'));
-
-      // Week-ends : on n'affiche que la date et le nom du jour (cellules vides).
-      if (isWeekend) {
-        tr.appendChild(td('', 'empty'));
-        tr.appendChild(td('', 'empty'));
-        tr.appendChild(td('', 'num empty'));
-        tr.appendChild(td('', 'num empty'));
-        tbody.appendChild(tr);
-        continue;
-      }
-
-      tr.appendChild(timeCell(month, day, 'arr', entry.arr));
-      tr.appendChild(timeCell(month, day, 'dep', entry.dep));
-
-      const hoursCell = td(hours ? fmtHours(hours) : '0,00', 'num');
-      hoursCell.title = roundInfo(entry.arr, entry.dep);
-      tr.appendChild(hoursCell);
-
-      const amountCell = td(fmtEuro(hours * rateForDay(currentYear, month, day)), 'num amount');
-      tr.appendChild(amountCell);
-
-      tbody.appendChild(tr);
     }
-    table.appendChild(tbody);
 
-    wrap.appendChild(table);
-    panel.appendChild(wrap);
+    const open = V.openShift(state.entries, key);
+    if (open) {
+      const p = partsOf(open);
+      const yesterday = new Date(year, month, day - 1).getDate() === p.day;
+      const box = el('div', 'reminder');
+      box.appendChild(el('p', null,
+        `${yesterday ? 'Hier' : cap(longDate(p.year, p.month, p.day))} : arrivée ${state.entries[open].arr}, départ manquant`));
+      box.appendChild(button('Noter ce départ', 'btn',
+        () => openTimePicker(p.year, p.month, p.day, 'dep', 'open-shift'), 'open-shift'));
+      card.appendChild(box);
+    }
+    if (yearUnsent(year)) card.appendChild(yearWarning(year));
+    return card;
+  }
+
+  function buildBackToToday() {
+    const now = new Date();
+    return button(
+      `Revenir à aujourd’hui (${longDate(now.getFullYear(), now.getMonth(), now.getDate())})`,
+      'btn wide', () => {
+        currentYear = now.getFullYear();
+        currentMonth = now.getMonth();
+        renderContent();
+        focusTitle();
+      }, 'back-today');
+  }
+
+  // ---- Mois --------------------------------------------------------------
+  function buildStepper(title, previous, next, prevLabel, nextLabel) {
+    const nav = el('div', 'stepper');
+    const make = (symbol, label, action, key) => {
+      const b = button(symbol, 'btn step', action || (() => {}), key);
+      b.setAttribute('aria-label', label);
+      b.disabled = !action;
+      return b;
+    };
+    nav.appendChild(make('‹', prevLabel, previous, 'nav-prev'));
+    const heading = el('h2', 'stepper-title', title);
+    heading.setAttribute('tabindex', '-1'); // reçoit le focus après un changement de vue
+    heading.dataset.key = 'title';
+    nav.appendChild(heading);
+    nav.appendChild(make('›', nextLabel, next, 'nav-next'));
+    return nav;
+  }
+
+  const firstYear = () => new Date().getFullYear() - 3;
+  const lastYear = () => new Date().getFullYear() + 3;
+
+  function shiftMonth(delta) {
+    followDay(); // le jour a pu changer depuis le dernier rendu
+    const d = new Date(currentYear, currentMonth + delta, 1);
+    currentYear = d.getFullYear();
+    currentMonth = d.getMonth();
+    renderContent();
+    announce(`${MONTHS[currentMonth]} ${currentYear}`);
+  }
+
+  function totalCard(totals) {
+    const card = el('div', 'card total');
+    const line = el('p', 'total-line');
+    line.appendChild(el('span', 'total-label', 'Total à payer'));
+    line.appendChild(el('strong', 'total-amount', fmtEuro(totals.amount)));
+    card.appendChild(line);
+    card.appendChild(el('p', 'total-hours', `${fmtHours(totals.hours)} h`));
+    return card;
+  }
+
+  function buildMonth(year, month) {
+    const panel = el('section', 'month');
+    const first = year === firstYear() && month === 0;
+    const last = year === lastYear() && month === 11;
+    panel.appendChild(buildStepper(`${MONTHS[month]} ${year}`,
+      first ? null : () => shiftMonth(-1), last ? null : () => shiftMonth(1),
+      'Mois précédent', 'Mois suivant'));
+    const today = todayKey();
+    // La carte du jour porte déjà l'avertissement de l'année courante.
+    const hasCard = today.startsWith(`${year}-${pad2(month + 1)}-`);
+    if (yearUnsent(year) && !hasCard) panel.appendChild(yearWarning(year));
+
+    const incomplete = V.incompleteDays(state.entries, year, month, today);
+    const total = totalCard(monthTotals(year, month));
+    if (dayKey(year, month, 1) > today) total.appendChild(el('p', 'card-note', 'Mois à venir'));
+    else if (incomplete.length) {
+      total.appendChild(button(`${incompleteLabel(incomplete.length)} ›`, 'btn warn', () => {
+        const entry = state.entries[incomplete[0]];
+        const target = focusKey(`${incomplete[0]}-${entry.arr ? 'dep' : 'arr'}`);
+        if (target) target.scrollIntoView({ block: 'center' });
+      }, 'incomplete'));
+    } else total.appendChild(el('p', 'card-note', 'Aucun jour incomplet'));
+    panel.appendChild(total);
+
+    panel.appendChild(buildDayTable(year, month, incomplete));
+    panel.appendChild(button(`Récapitulatif ${year}`, 'btn wide', openRecap, 'recap'));
     return panel;
   }
 
-  /**
-   * Cellule contenant un champ horaire (arrivée/départ).
-   * On n'utilise PAS <input type="time"> : sur Android, le sélecteur natif
-   * (horloge système) tronque ses propres boutons (« Définir » coupé). On
-   * affiche donc un champ en lecture seule qui ouvre notre sélecteur maison,
-   * dont on maîtrise entièrement la mise en page.
-   */
-  function timeCell(month, day, field, value) {
-    const cell = document.createElement('td');
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'cell-input';
-    input.readOnly = true;
-    input.inputMode = 'none';
-    input.placeholder = '--:--';
-    input.dataset.day = String(day);
-    input.dataset.month = String(month);
-    input.dataset.field = field;
-    input.value = value || '';
-    const open = (e) => {
-      e.preventDefault();
-      openTimePicker(input);
-    };
-    input.addEventListener('click', open);
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') open(e);
+  function headerRow(labels) {
+    const thead = el('thead');
+    const tr = el('tr');
+    labels.forEach((label) => {
+      const th = el('th', null, label);
+      th.scope = 'col';
+      tr.appendChild(th);
     });
-    cell.appendChild(input);
-    return cell;
+    thead.appendChild(tr);
+    return thead;
   }
 
-  /** Recalcule la ligne et les totaux du mois sans tout reconstruire. */
-  function refreshRow(input, month, day) {
-    const tr = input.closest('tr');
-    const entry = getEntry(currentYear, month, day);
-    const hours = computeHours(entry.arr, entry.dep);
-    const cells = tr.querySelectorAll('td');
-    cells[4].textContent = hours ? fmtHours(hours) : '0,00';
-    cells[4].title = roundInfo(entry.arr, entry.dep);
-    cells[5].textContent = fmtEuro(hours * rateForDay(currentYear, month, day));
-
-    const totals = monthTotals(currentYear, month);
-    const titleTotal = document.querySelectorAll('.total-box .value');
-    if (titleTotal.length === 2) {
-      titleTotal[0].textContent = fmtHours(totals.hours);
-      titleTotal[1].textContent = fmtEuro(totals.amount);
-    }
+  function timeButton(year, month, day, field, className, conflicted, ownKey) {
+    const value = getEntry(year, month, day)[field] || '';
+    const cell = `${dayKey(year, month, day)}-${field}`;
+    const key = ownKey || cell;
+    const b = button(value || '--:--', className, () => openTimePicker(year, month, day, field, key), key);
+    let what = value ? `${value}, modifier` : 'non saisi';
+    if (conflicted.has(cell)) what = `${value || 'effacé'}, à vérifier`;
+    b.setAttribute('aria-label',
+      `${field === 'arr' ? 'Arrivée' : 'Départ'}, ${longDate(year, month, day)}, ${what}`);
+    return b;
   }
 
-  // ---- Vue récapitulative ------------------------------------------------
-  function buildRecap() {
-    const panel = el('section', 'panel');
-    let yHours = 0;
-    let yAmount = 0;
+  function buildDayTable(year, month, incomplete) {
+    const table = el('table', 'days');
+    table.appendChild(el('caption', 'sr-only', `Saisies de ${MONTHS[month].toLowerCase()} ${year}`));
+    table.appendChild(headerRow(['Jour', 'Arrivée', 'Départ', 'Durée']));
+    const tbody = el('tbody');
+    // Rôles explicites : à fort grossissement, le CSS met les rangées en grille.
+    table.setAttribute('role', 'table');
+    const today = todayKey();
+    const conflicted = conflictCells();
+    const n = daysInMonth(year, month);
 
-    const bar = el('div', 'summary-bar');
-    bar.innerHTML = `<div class="title">Récapitulatif ${currentYear}</div>`;
-    panel.appendChild(bar);
+    for (let day = 1; day <= n; day++) {
+      const key = dayKey(year, month, day);
+      const tr = el('tr');
+      if (!V.isWorkday(key)) {
+        const until = day < n && !V.isWorkday(dayKey(year, month, day + 1)) ? day + 1 : day;
+        tr.className = 'weekend';
+        const cell = el('th', null, `Week-end ${until > day ? `${day}–${until}` : day}`);
+        cell.setAttribute('colspan', '4');
+        tr.appendChild(cell);
+        tbody.appendChild(tr);
+        day = until;
+        continue;
+      }
+      const entry = getEntry(year, month, day);
+      if (key === today) tr.classList.add('is-today');
+      if (incomplete.includes(key)) tr.classList.add('is-incomplete');
 
-    const wrap = el('div', 'table-wrap');
-    const table = document.createElement('table');
-    table.innerHTML = `
-      <thead>
-        <tr>
-          <th>Mois</th>
-          <th class="num">Total heures</th>
-          <th class="num">Montant (€)</th>
-        </tr>
-      </thead>`;
+      tr.setAttribute('role', 'row');
+      const head = el('th');
+      head.scope = 'row';
+      head.setAttribute('role', 'rowheader');
+      const visible = el('span', null, key === today ? `Auj. ${day}` : shortDay(year, month, day));
+      visible.setAttribute('aria-hidden', 'true');
+      head.appendChild(visible);
+      head.appendChild(el('span', 'sr-only', longDate(year, month, day)));
+      tr.appendChild(head);
 
-    const tbody = document.createElement('tbody');
-    MONTHS.forEach((name, idx) => {
-      const t = monthTotals(currentYear, idx);
-      yHours += t.hours;
-      yAmount += t.amount;
-
-      const tr = el('tr', 'recap-row');
-      tr.appendChild(td(name, 'month'));
-      tr.appendChild(td(fmtHours(t.hours), 'num'));
-      tr.appendChild(td(fmtEuro(t.amount), 'num amount'));
-      tr.addEventListener('click', () => {
-        currentMonth = idx;
-        renderTabs();
-        renderContent();
+      ['arr', 'dep'].forEach((field) => {
+        const cell = el('td');
+        cell.setAttribute('role', 'cell');
+        const b = timeButton(year, month, day, field, 'time', conflicted);
+        if (conflicted.has(`${key}-${field}`)) {
+          b.classList.add('conflict');
+          b.appendChild(el('span', 'time-flag', 'À vérifier'));
+        }
+        cell.appendChild(b);
+        tr.appendChild(cell);
       });
+
+      const duration = el('td', 'duration');
+      duration.setAttribute('role', 'cell');
+      if (entry.arr && entry.dep) {
+        const hours = computeHours(entry.arr, entry.dep);
+        duration.title = roundInfo(entry.arr, entry.dep);
+        duration.appendChild(el('span', 'hours', `${fmtHours(hours)} h`));
+        duration.appendChild(el('span', 'amount', fmtEuro(hours * rateForDay(year, month, day))));
+      } else if (incomplete.includes(key)) duration.textContent = 'Incomplet';
+      else if (key === today && entry.arr) duration.textContent = 'en cours';
+      else duration.textContent = '—';
+      tr.appendChild(duration);
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    return table;
+  }
+
+  // ---- Récapitulatif annuel ----------------------------------------------
+  function openRecap() {
+    lastMonth = currentMonth;
+    currentMonth = -1;
+    history.pushState({ view: 'recap' }, '');
+    renderContent();
+    focusKey('recap-back');
+    announce(`Récapitulatif ${currentYear}`);
+    if (window.scrollTo) window.scrollTo(0, 0);
+  }
+
+  function leaveRecap() {
+    if (currentMonth !== -1) return;
+    currentMonth = lastMonth;
+    renderContent();
+    focusTitle();
+    announce(`${MONTHS[currentMonth]} ${currentYear}`);
+  }
+
+  function closeRecap() {
+    if (history.state && history.state.view === 'recap') history.back(); // popstate
+    else leaveRecap();
+  }
+
+  function shiftYear(delta) {
+    currentYear += delta;
+    renderContent();
+    announce(`Récapitulatif ${currentYear}`);
+  }
+
+  function buildRecap() {
+    const panel = el('section', 'month');
+    panel.appendChild(button('← Mois', 'btn back', closeRecap, 'recap-back'));
+    panel.appendChild(buildStepper(String(currentYear),
+      currentYear > firstYear() ? () => shiftYear(-1) : null,
+      currentYear < lastYear() ? () => shiftYear(1) : null,
+      'Année précédente', 'Année suivante'));
+    if (yearUnsent(currentYear)) panel.appendChild(yearWarning(currentYear));
+
+    const now = new Date();
+    const today = todayKey();
+    const months = MONTHS.map((name, idx) => monthTotals(currentYear, idx));
+    panel.appendChild(totalCard(months.reduce(
+      (sum, t) => ({ hours: sum.hours + t.hours, amount: sum.amount + t.amount }), { hours: 0, amount: 0 })));
+    if (!Object.keys(state.entries).some((k) => k.startsWith(`${currentYear}-`))) {
+      panel.appendChild(el('p', 'empty-note', `Aucune saisie en ${currentYear}`));
+    }
+
+    const table = el('table', 'recap');
+    table.appendChild(el('caption', 'sr-only', `Totaux par mois de ${currentYear}`));
+    table.appendChild(headerRow(['Mois', 'Heures', 'Montant']));
+    const tbody = el('tbody');
+    MONTHS.forEach((name, idx) => {
+      const tr = el('tr');
+      const head = el('th');
+      head.scope = 'row';
+      const notes = [];
+      if (currentYear === now.getFullYear() && idx === now.getMonth()) notes.push('en cours');
+      const missing = V.incompleteDays(state.entries, currentYear, idx, today).length;
+      if (missing) notes.push(missing === 1 ? '1 incomplet' : `${missing} incomplets`);
+      const open = button(name, 'month-link', () => { lastMonth = idx; closeRecap(); }, `month-${idx}`);
+      if (notes.length) open.appendChild(el('span', 'month-note', notes.join(' · ')));
+      head.appendChild(open);
+      tr.appendChild(head);
+      tr.appendChild(el('td', null, `${fmtHours(months[idx].hours)} h`));
+      tr.appendChild(el('td', 'amount', fmtEuro(months[idx].amount)));
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
-
-    const tfoot = document.createElement('tfoot');
-    const ftr = document.createElement('tr');
-    ftr.innerHTML = `
-      <td>TOTAL ANNÉE</td>
-      <td class="num">${fmtHours(yHours)}</td>
-      <td class="num amount">${fmtEuro(yAmount)}</td>`;
-    tfoot.appendChild(ftr);
-    table.appendChild(tfoot);
-
-    wrap.appendChild(table);
-    panel.appendChild(wrap);
-
-    // Totaux dans le bandeau
-    const totalsBox = el('div', 'totals');
-    totalsBox.appendChild(totalBox('Total heures', fmtHours(yHours)));
-    totalsBox.appendChild(totalBox('Total à payer', fmtEuro(yAmount)));
-    bar.appendChild(totalsBox);
-
+    panel.appendChild(table);
     return panel;
   }
 
@@ -941,100 +1097,109 @@
       rows.push(['TOTAL', '', '', '', fmtHours(t.hours), '', fmtHours(t.amount)]);
     }
 
+    downloadCsv(rows, isRecap
+      ? `planning-eloi-recap-${currentYear}.csv`
+      : `planning-eloi-${MONTHS[currentMonth]}-${currentYear}.csv`);
+  }
+
+  /** Journées d'une année qu'aucune opération n'enverra, en CSV. */
+  function exportUnsent(year) {
+    const queued = {};
+    outbox.forEach((o) => { queued[SC.cellKey(o.year, o.month, o.day, o.field)] = o.value; });
+    const rows = [['Date', 'Arrivée', 'Départ', 'Heures']].concat(V.unsentKeys(state.entries, queued, year)
+      .map((k) => {
+        const e = state.entries[k];
+        return [fmtDateFr(k), e.arr || '', e.dep || '', fmtHours(computeHours(e.arr, e.dep))];
+      }));
+    downloadCsv(rows, `planning-eloi-non-envoyees-${year}.csv`);
+  }
+
+  function downloadCsv(rows, name) {
     // CSV séparé par ; (convention FR) avec échappement des guillemets
     const csv = rows
       .map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(';'))
       .join('\r\n');
-
-    const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
+    // Marque d'ordre des octets : les tableurs reconnaissent ainsi l'UTF-8.
+    const blob = new Blob([String.fromCharCode(0xFEFF) + csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = isRecap
-      ? `planning-eloi-recap-${currentYear}.csv`
-      : `planning-eloi-${MONTHS[currentMonth]}-${currentYear}.csv`;
+    a.download = name;
     a.click();
     URL.revokeObjectURL(url);
   }
 
   // ---- Petits utilitaires DOM -------------------------------------------
-  function el(tag, className) {
+  function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
     return node;
   }
-  function td(text, className) {
-    const cell = el('td', className);
-    cell.textContent = text;
-    return cell;
+  function button(text, className, onClick, key) {
+    const b = el('button', className, text);
+    b.type = 'button';
+    if (key) b.dataset.key = key;
+    b.addEventListener('click', onClick);
+    return b;
   }
-  function totalBox(label, value) {
-    const box = el('div', 'total-box');
-    box.innerHTML = `<span class="label">${label}</span><span class="value">${value}</span>`;
-    return box;
-  }
+  const byId = (id) => document.getElementById(id);
+  const on = (id, type, fn) => byId(id).addEventListener(type, fn);
+  const DIALOGS = ['settings-modal', 'share-modal', 'confirm-modal', 'rates-modal', 'time-modal', 'conflict-modal'];
+  const anyDialogOpen = () => DIALOGS.some((id) => byId(id).open);
+  const closeDialog = (id) => { if (byId(id).open) byId(id).close(); };
 
-  // ---- Initialisation & contrôles ---------------------------------------
-  function initControls() {
-    const yearSel = document.getElementById('year-select');
-    const thisYear = new Date().getFullYear();
-    for (let y = thisYear - 3; y <= thisYear + 3; y++) {
-      const opt = document.createElement('option');
-      opt.value = String(y);
-      opt.textContent = String(y);
-      if (y === currentYear) opt.selected = true;
-      yearSel.appendChild(opt);
-    }
-    yearSel.addEventListener('change', () => {
-      currentYear = Number(yearSel.value);
-      renderContent();
-    });
-
-    // Le taux horaire se gère désormais dans une fenêtre dédiée (historique daté).
-    document.getElementById('rates-btn').addEventListener('click', () => {
-      closeSettings();
-      openRatesModal();
-    });
-    renderRatesUi();
-
-    // Actions issues du panneau Réglages : on ferme d'abord les Réglages.
-    document.getElementById('share-btn').addEventListener('click', () => { closeSettings(); openShareModal(); });
-    document.getElementById('export-btn').addEventListener('click', () => { closeSettings(); exportCsv(); });
-    document.getElementById('reset-btn').addEventListener('click', () => { closeSettings(); openConfirmModal(); });
-  }
-
-  // ---- Panneau Réglages -------------------------------------------------
+  // ---- Réglages ----------------------------------------------------------
   function openSettings() {
-    document.getElementById('settings-modal').classList.remove('hidden');
+    byId('export-btn').textContent = currentMonth === -1
+      ? `Exporter le récapitulatif ${currentYear} (CSV)`
+      : `Exporter ${MONTHS[currentMonth].toLowerCase()} ${currentYear} (CSV)`;
+    byId('reset-btn').textContent = `Effacer les saisies de ${currentYear}`;
+    renderRatesUi();
+    byId('settings-modal').showModal();
   }
+  const closeSettings = () => closeDialog('settings-modal');
 
-  function closeSettings() {
-    document.getElementById('settings-modal').classList.add('hidden');
-  }
+  // ---- Confirmation -------------------------------------------------------
+  let confirmAccepted = false;
+  let confirmDone = null;
+  let confirmExtra = null;
 
-  function setupSettingsModal() {
-    const modal = document.getElementById('settings-modal');
-    document.getElementById('settings-btn').addEventListener('click', openSettings);
-    document.getElementById('settings-close').addEventListener('click', closeSettings);
-    modal.addEventListener('click', (e) => { if (e.target === modal) closeSettings(); });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeSettings();
+  /** Résout true si l'action est confirmée, false pour toute autre fermeture. */
+  function askConfirm({ title, message, okLabel, extraLabel, onExtra }) {
+    byId('confirm-title').textContent = title;
+    byId('confirm-message').textContent = message;
+    byId('confirm-ok').textContent = okLabel;
+    byId('confirm-extra').textContent = extraLabel || '';
+    byId('confirm-extra').hidden = !extraLabel;
+    confirmExtra = onExtra || null;
+    confirmAccepted = false;
+    return new Promise((resolve) => {
+      confirmDone = resolve;
+      byId('confirm-modal').showModal();
+      byId('confirm-cancel').focus(); // choix le moins destructeur par défaut
     });
   }
 
-  // ---- Fenêtre de confirmation de réinitialisation ----------------------
-  function openConfirmModal() {
-    const modal = document.getElementById('confirm-modal');
-    document.getElementById('confirm-message').textContent =
-      `Toutes les saisies de l'année ${currentYear} seront définitivement effacées. ` +
-      `Cette action est irréversible.`;
-    modal.classList.remove('hidden');
-    // Place le focus sur « Annuler » (option la moins destructrice) par défaut.
-    document.getElementById('confirm-cancel').focus();
+  function setupConfirmModal() {
+    on('confirm-cancel', 'click', () => closeDialog('confirm-modal'));
+    on('confirm-ok', 'click', () => { confirmAccepted = true; closeDialog('confirm-modal'); });
+    on('confirm-extra', 'click', () => { if (confirmExtra) confirmExtra(); });
+    on('confirm-modal', 'close', () => {
+      const done = confirmDone;
+      confirmDone = null;
+      if (done) done(confirmAccepted);
+    });
   }
 
-  function closeConfirmModal() {
-    document.getElementById('confirm-modal').classList.add('hidden');
+  function openResetConfirm() {
+    const local = yearUnsent(currentYear) ? ' sur ce téléphone seulement' : '';
+    askConfirm({
+      title: `Effacer les saisies de ${currentYear}`,
+      message: `Toutes les saisies de l’année ${currentYear} seront définitivement effacées${local}. ` +
+        'Cette action est irréversible.',
+      okLabel: 'Effacer définitivement',
+    }).then((yes) => { if (yes) performReset(); });
   }
 
   function performReset() {
@@ -1057,20 +1222,6 @@
     // chaque cellule supprimée devient une opération explicite dans l'outbox.
     clears.forEach((c) => enqueueOp(currentYear, c.month0, c.day, c.field, ''));
     renderContent();
-  }
-
-  function setupConfirmModal() {
-    const modal = document.getElementById('confirm-modal');
-    document.getElementById('confirm-cancel').addEventListener('click', closeConfirmModal);
-    document.getElementById('confirm-ok').addEventListener('click', () => {
-      closeConfirmModal();
-      performReset();
-    });
-    // Clic sur le fond ou touche Échap : annule (ne supprime rien).
-    modal.addEventListener('click', (e) => { if (e.target === modal) closeConfirmModal(); });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeConfirmModal();
-    });
   }
 
   // ---- Gestion des taux horaires (historique daté) ----------------------
@@ -1104,17 +1255,14 @@
 
   /** Met à jour l'affichage du taux en cours (Réglages) + la liste si ouverte. */
   function renderRatesUi() {
-    const disp = document.getElementById('current-rate-display');
+    const disp = byId('current-rate-display');
     if (disp) disp.textContent = `${fmtEuro(currentRate())}/h`;
-    const list = document.getElementById('rates-list');
-    if (list && !document.getElementById('rates-modal').classList.contains('hidden')) {
-      renderRatesList();
-    }
+    if (byId('rates-modal').open) renderRatesList();
   }
 
   function renderRatesList() {
-    const list = document.getElementById('rates-list');
-    list.innerHTML = '';
+    const list = byId('rates-list');
+    list.replaceChildren();
     const sorted = sortRates(state.rates);
     const today = todayKey();
     // Indice du taux en vigueur aujourd'hui (le plus récent <= aujourd'hui).
@@ -1124,33 +1272,18 @@
     // Affichage du plus récent au plus ancien.
     for (let i = sorted.length - 1; i >= 0; i--) {
       const it = sorted[i];
-      const li = el('li', 'rate-item');
-      if (i === activeIdx) li.classList.add('active');
-
+      const li = el('li', i === activeIdx ? 'rate-item active' : 'rate-item');
       const info = el('div', 'rate-info');
-      const val = el('span', 'rate-value');
-      val.textContent = `${fmtEuro(it.value)}/h`;
-      const per = el('span', 'rate-period');
-      per.textContent = ratePeriodLabel(sorted, i);
-      info.appendChild(val);
-      info.appendChild(per);
-      if (i === activeIdx) {
-        const badge = el('span', 'rate-badge');
-        badge.textContent = 'actuel';
-        info.appendChild(badge);
-      }
+      info.appendChild(el('span', 'rate-value', `${fmtEuro(it.value)}/h`));
+      info.appendChild(el('span', 'rate-period', ratePeriodLabel(sorted, i)));
+      if (i === activeIdx) info.appendChild(el('span', 'rate-badge', 'actuel'));
       li.appendChild(info);
 
       // Suppression (interdite s'il ne reste qu'un seul taux).
-      const del = el('button', 'rate-del');
-      del.type = 'button';
-      del.textContent = '✕';
-      del.title = 'Supprimer ce taux';
-      del.setAttribute('aria-label', 'Supprimer ce taux');
-      if (sorted.length <= 1) del.disabled = true;
-      else del.addEventListener('click', () => deleteRate(it.from));
+      const del = button('✕', 'btn rate-del', () => deleteRate(it.from));
+      del.setAttribute('aria-label', `Supprimer le taux ${fmtEuro(it.value)} du ${fmtDateFr(it.from)}`);
+      del.disabled = sorted.length <= 1;
       li.appendChild(del);
-
       list.appendChild(li);
     }
   }
@@ -1185,7 +1318,6 @@
     save();
     if (syncEnabled()) pushRates();
     renderContent();      // recalcule tous les montants affichés
-    renderRatesList();
     renderRatesUi();
     valInput.value = '';
     setRatesFeedback(`Taux ${fmtEuro(value)}/h enregistré (depuis le ${fmtDateFr(from)}).`, 'ok');
@@ -1193,152 +1325,195 @@
 
   function deleteRate(from) {
     if (state.rates.length <= 1) return;
-    state.rates = sortRates(state.rates.filter((r) => r.from !== from));
-    save();
-    if (syncEnabled()) pushRates();
-    renderContent();
-    renderRatesList();
-    renderRatesUi();
-    setRatesFeedback('Taux supprimé.', 'info');
+    const sorted = sortRates(state.rates);
+    const i = sorted.findIndex((r) => r.from === from);
+    const rate = sorted[i];
+    const other = sorted[i - 1] || sorted[i + 1];
+    askConfirm({
+      title: `Supprimer le taux de ${fmtEuro(rate.value)}/h ?`,
+      message: `Depuis le ${fmtDateFr(rate.from)}. Les journées de cette période seront recalculées à ` +
+        `${fmtEuro(other.value)}/h, y compris les mois passés.`,
+      okLabel: 'Supprimer le taux',
+    }).then((yes) => {
+      if (!yes) return;
+      state.rates = sortRates(state.rates.filter((r) => r.from !== from));
+      save();
+      if (syncEnabled()) pushRates();
+      renderContent();
+      renderRatesUi();
+      byId('rates-close').focus();
+      setRatesFeedback('Taux supprimé.', 'info');
+    });
+  }
+
+  function hintExistingRate() {
+    const existing = state.rates.find((r) => r.from === byId('rate-from').value);
+    setRatesFeedback(existing ? `Ce taux remplacera ${fmtEuro(existing.value)}/h à cette date.` : '', 'info');
   }
 
   function openRatesModal() {
-    const modal = document.getElementById('rates-modal');
     setRatesFeedback('');
     // Date par défaut = aujourd'hui, pour éviter une saisie vide.
-    const fromInput = document.getElementById('rate-from');
+    const fromInput = byId('rate-from');
     if (!fromInput.value) fromInput.value = todayKey();
-    modal.classList.remove('hidden');
+    byId('rates-modal').showModal();
     renderRatesList();
   }
 
-  function closeRatesModal() {
-    document.getElementById('rates-modal').classList.add('hidden');
-  }
-
   function setupRatesModal() {
-    const modal = document.getElementById('rates-modal');
-    document.getElementById('rate-add').addEventListener('click', addRate);
-    document.getElementById('rates-close').addEventListener('click', closeRatesModal);
-    modal.addEventListener('click', (e) => { if (e.target === modal) closeRatesModal(); });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeRatesModal();
-    });
+    on('rate-add', 'click', addRate);
+    on('rates-close', 'click', () => closeDialog('rates-modal'));
+    on('rate-from', 'input', hintExistingRate);
+    on('rate-value', 'input', hintExistingRate);
   }
 
-  // ---- Sélecteur d'horaire maison (remplace le picker natif) ------------
-  // Cellule en cours d'édition (renseignée à l'ouverture du sélecteur).
+  // ---- Sélecteur d'horaire -------------------------------------------------
+  // Journée en cours d'édition (renseignée à l'ouverture du sélecteur).
   let activeTimeCell = null;
 
-  function closeTimeModal() {
-    document.getElementById('time-modal').classList.add('hidden');
-    activeTimeCell = null;
+  const pickedTime = () => {
+    const h = byId('time-hours').value;
+    const m = byId('time-minutes').value;
+    return h && m ? `${h}:${m}` : '';
+  };
+
+  function setPicked(value) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(value || '');
+    byId('time-hours').value = m ? pad2(Number(m[1])) : '';
+    byId('time-minutes').value = m ? m[2] : '';
   }
 
-  /** Ouvre le sélecteur pour le champ horaire associé à `input`. */
-  function openTimePicker(input) {
-    const modal = document.getElementById('time-modal');
-    const hoursSel = document.getElementById('time-hours');
-    const minutesSel = document.getElementById('time-minutes');
-    const month = Number(input.dataset.month);
-    const day = Number(input.dataset.day);
-    const field = input.dataset.field;
-    activeTimeCell = { input, month, day, field };
-
-    // Titre : « Arrivée » / « Départ » + la date concernée.
-    document.getElementById('time-title').textContent =
-      field === 'dep' ? 'Heure de départ' : "Heure d'arrivée";
-    document.getElementById('time-subtitle').textContent =
-      `${pad2(day)}/${pad2(month + 1)}/${currentYear} · ${WEEKDAYS[new Date(currentYear, month, day).getDay()]}`;
-
-    // Valeur courante, ou 09:00 par défaut si le champ est vide.
-    const m = /^(\d{1,2}):(\d{2})$/.exec((input.value || '').trim());
-    hoursSel.value = m ? pad2(Number(m[1])) : '09';
-    minutesSel.value = m ? pad2(Number(m[2])) : '00';
-
-    modal.classList.remove('hidden');
-    hoursSel.focus();
+  function updatePreview() {
+    if (!activeTimeCell) return;
+    const { year, month, day, field } = activeTimeCell;
+    const entry = getEntry(year, month, day);
+    const value = pickedTime();
+    const preview = V.previewTime({
+      arr: field === 'arr' ? value : entry.arr || '',
+      dep: field === 'dep' ? value : entry.dep || '',
+      field,
+      rate: rateForDay(year, month, day),
+    });
+    byId('time-preview-text').textContent = preview.text;
+    byId('time-preview-alert').textContent = preview.alert;
+    byId('time-confirm').disabled = !value;
   }
 
-  /** Applique (ou efface) la valeur saisie sur la cellule active. */
+  function openTimePicker(year, month, day, field, openerKey) {
+    const key = dayKey(year, month, day);
+    // Un champ en conflit montre les deux valeurs avant toute écriture.
+    if (conflictCells().has(`${key}-${field}`)) { openConflictModal(); return; }
+    const entry = getEntry(year, month, day);
+    const now = nowText();
+    const isToday = key === todayKey();
+    const nightEnd = field === 'dep' && key === V.openShift(state.entries, todayKey()) && now < (entry.arr || '');
+    activeTimeCell = { year, month, day, field, openerKey };
+    byId('time-title').textContent = field === 'dep' ? 'Heure de départ' : 'Heure d’arrivée';
+    byId('time-subtitle').textContent = `${cap(longDate(year, month, day))} ${year}`;
+    setPicked(V.proposeTime({ value: entry[field] || '', field, isToday, nightEnd, now }));
+    byId('time-now').hidden = !isToday;
+    byId('time-clear').hidden = !entry[field];
+    byId('time-warning').textContent = yearUnsent(year) ? `${year} n’est pas envoyée à la feuille.` : '';
+    updatePreview();
+    byId('time-modal').showModal();
+    byId('time-hours').focus();
+  }
+
+  /** Applique (ou efface) la valeur sur la journée en cours d'édition. */
   function commitTime(value) {
     if (!activeTimeCell) return;
-    const { input, month, day, field } = activeTimeCell;
-    input.value = value;
-    setEntry(currentYear, month, day, field, value);
-    refreshRow(input, month, day);
-    closeTimeModal();
+    const { year, month, day, field, openerKey } = activeTimeCell;
+    activeTimeCell = null;
+    setEntry(year, month, day, field, value);
+    closeDialog('time-modal');
+    renderContent();
+    const cell = `${dayKey(year, month, day)}-${field}`;
+    if (!focusKey(openerKey) && !focusKey(`tile-${cell}`) && !focusKey(cell)) focusTitle();
+    const entry = getEntry(year, month, day);
+    const label = field === 'arr' ? 'Arrivée' : 'Départ';
+    const e = field === 'arr' ? 'e' : '';
+    const done = entry.arr && entry.dep ? ` ${fmtHours(computeHours(entry.arr, entry.dep))} heures.` : '';
+    announce(value ? `${label} enregistré${e}, ${value}.${done}` : `${label} effacé${e}.`);
   }
 
   function setupTimeModal() {
-    const modal = document.getElementById('time-modal');
-    const hoursSel = document.getElementById('time-hours');
-    const minutesSel = document.getElementById('time-minutes');
-
-    // Remplit les listes Heures (00–23) et Minutes (00–59).
-    for (let h = 0; h < 24; h++) {
-      const opt = document.createElement('option');
-      opt.value = pad2(h);
-      opt.textContent = pad2(h);
-      hoursSel.appendChild(opt);
-    }
-    for (let mi = 0; mi < 60; mi++) {
-      const opt = document.createElement('option');
-      opt.value = pad2(mi);
-      opt.textContent = pad2(mi);
-      minutesSel.appendChild(opt);
-    }
-
-    document.getElementById('time-confirm').addEventListener('click', () => {
-      commitTime(`${hoursSel.value}:${minutesSel.value}`);
+    const hoursSel = byId('time-hours');
+    const minutesSel = byId('time-minutes');
+    const fill = (select, count) => {
+      const none = el('option', null, '--');
+      none.value = '';
+      select.appendChild(none);
+      for (let i = 0; i < count; i++) {
+        const opt = el('option', null, pad2(i));
+        opt.value = pad2(i);
+        select.appendChild(opt);
+      }
+    };
+    fill(hoursSel, 24);
+    fill(minutesSel, 60);
+    hoursSel.addEventListener('change', () => {
+      if (hoursSel.value && !minutesSel.value) minutesSel.value = '00';
+      updatePreview();
     });
-    document.getElementById('time-clear').addEventListener('click', () => commitTime(''));
-    document.getElementById('time-cancel').addEventListener('click', closeTimeModal);
-    // Clic sur le fond ou touche Échap : annule (ne modifie rien).
-    modal.addEventListener('click', (e) => { if (e.target === modal) closeTimeModal(); });
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !modal.classList.contains('hidden')) closeTimeModal();
+    minutesSel.addEventListener('change', updatePreview);
+    [hoursSel, minutesSel].forEach((select) => select.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      byId('time-form').requestSubmit();
+    }));
+    // Annulation après un rendu distant : le déclencheur d'origine a été recréé.
+    on('time-modal', 'close', () => {
+      const cancelled = activeTimeCell;
+      activeTimeCell = null;
+      // Pendant « close », le focus est encore dans la fenêtre qui se ferme.
+      const focus = document.activeElement;
+      if (cancelled && (focus === document.body || byId('time-modal').contains(focus))) {
+        setTimeout(() => {
+          if (document.activeElement === document.body) focusKey(cancelled.openerKey);
+        }, 0);
+      }
     });
+    on('time-now', 'click', () => { setPicked(nowText()); updatePreview(); });
+    on('time-form', 'submit', (e) => {
+      e.preventDefault();
+      if (pickedTime()) commitTime(pickedTime());
+    });
+    on('time-clear', 'click', () => commitTime(''));
+    on('time-cancel', 'click', () => closeDialog('time-modal'));
   }
 
   // ---- Fenêtre de partage (configuration de la synchro) -----------------
   function openShareModal() {
-    const modal = document.getElementById('share-modal');
-    const urlInput = document.getElementById('share-url');
-    const yearSel = document.getElementById('share-year');
-    const feedback = document.getElementById('share-feedback');
+    closeSettings();
+    const urlInput = byId('share-url');
+    const yearSel = byId('share-year');
+    const feedback = byId('share-feedback');
 
     // Liste d'années autour de l'année courante
-    yearSel.innerHTML = '';
-    const thisYear = new Date().getFullYear();
-    for (let y = thisYear - 3; y <= thisYear + 3; y++) {
-      const opt = document.createElement('option');
+    yearSel.replaceChildren();
+    for (let y = firstYear(); y <= lastYear(); y++) {
+      const opt = el('option', null, String(y));
       opt.value = String(y);
-      opt.textContent = String(y);
       yearSel.appendChild(opt);
     }
     urlInput.value = sync.url || '';
-    yearSel.value = String(sync.year || currentYear);
+    yearSel.value = String(sync.year || new Date().getFullYear());
     feedback.textContent = '';
     feedback.className = 'modal-feedback';
-    document.getElementById('share-disable').classList.toggle('hidden', !syncEnabled());
+    byId('share-disable').classList.toggle('hidden', !syncEnabled());
 
-    modal.classList.remove('hidden');
+    byId('share-modal').showModal();
     urlInput.focus();
   }
 
-  function closeShareModal() {
-    document.getElementById('share-modal').classList.add('hidden');
-  }
+  const closeShareModal = () => closeDialog('share-modal');
 
   function setupShareModal() {
-    const modal = document.getElementById('share-modal');
     const urlInput = document.getElementById('share-url');
     const yearSel = document.getElementById('share-year');
     const feedback = document.getElementById('share-feedback');
 
     document.getElementById('share-cancel').addEventListener('click', closeShareModal);
-    modal.addEventListener('click', (e) => { if (e.target === modal) closeShareModal(); });
 
     document.getElementById('share-disable').addEventListener('click', () => {
       sync = { url: '', year: null };
@@ -1347,6 +1522,7 @@
       setSyncStatus('off', '');
       document.getElementById('sync-status').classList.add('hidden');
       closeShareModal();
+      renderContent();
     });
 
     document.getElementById('share-save').addEventListener('click', async () => {
@@ -1372,6 +1548,26 @@
         return;
       }
 
+      // Une feuille remplace le contenu local de son année : prévenir si des
+      // journées de ce téléphone n'y ont jamais été envoyées.
+      const unsent = targetChanged ? V.unsentDays(state.entries, outbox, year) : 0;
+      if (unsent) {
+        const yes = await askConfirm({
+          title: `Remplacer les saisies de ${year} ?`,
+          message: unsent === 1
+            ? `1 journée de ${year} sur ce téléphone sera remplacée par le contenu de la feuille. Exporte-la d’abord pour la ressaisir.`
+            : `${unsent} journées de ${year} sur ce téléphone seront remplacées par le contenu de la feuille. Exporte-les d’abord pour les ressaisir.`,
+          okLabel: 'Remplacer',
+          extraLabel: 'Exporter ces journées (CSV)',
+          onExtra: () => exportUnsent(year),
+        });
+        if (!yes) {
+          feedback.className = 'modal-feedback info';
+          feedback.textContent = 'Connexion annulée. Rien n’a changé.';
+          return;
+        }
+      }
+
       sync = { url, year };
       try {
         const ping = await jsonp({ action: 'ping' }, 15000);
@@ -1395,69 +1591,57 @@
       }
       saveSync();
       currentYear = year;
-      const yearSelMain = document.getElementById('year-select');
-      if (yearSelMain) yearSelMain.value = String(year);
       feedback.className = 'modal-feedback ok';
       feedback.textContent = 'Connecté ! Synchronisation en cours…';
       setSyncStatus('sync', 'Synchronisation…');
       await syncNow();
+      renderContent();
       startPolling();
       setTimeout(closeShareModal, 600);
     });
   }
 
-  /**
-   * À l'ouverture, place le curseur sur le champ à saisir pour AUJOURD'HUI :
-   *  - sur l'heure d'arrivée si elle n'est pas encore renseignée ;
-   *  - sur l'heure de départ si l'arrivée est déjà saisie (et pas le départ).
-   * N'agit que si l'on affiche bien le mois courant de l'année courante.
-   */
-  function focusTodayInput() {
-    const now = new Date();
-    if (currentMonth !== now.getMonth() || currentYear !== now.getFullYear()) return;
-
-    const day = now.getDate();
-    const { arr, dep } = getEntry(currentYear, currentMonth, day);
-
-    // Champ cible : arrivée si absente, sinon départ si l'arrivée est saisie.
-    let field = null;
-    if (!arr) field = 'arr';
-    else if (!dep) field = 'dep';
-    if (!field) return; // journée déjà complète : on ne force rien
-
-    const input = contentEl.querySelector(
-      `.cell-input[data-day="${day}"][data-field="${field}"]`
-    );
-    if (!input) return;
-
-    input.scrollIntoView({ block: 'center', behavior: 'auto' });
-    // léger délai : laisse le rendu/scroll se stabiliser avant le focus
-    setTimeout(() => {
-      input.focus({ preventScroll: true });
-      input.classList.add('focus-today');
-    }, 60);
+  // ---- Changement de jour --------------------------------------------------
+  /** L'application reste ouverte d'un jour à l'autre : suivre la date réelle. */
+  function refreshDay() {
+    if (todayKey() !== followedDay && !anyDialogOpen()) renderContent();
   }
 
   // ---- Démarrage ---------------------------------------------------------
+  // Une URL enregistrée sans année suivrait l'année consultée : la fixer.
+  if (syncEnabled() && !sync.year) sync.year = currentYear;
   runMigration(); // migre l'ancienne file `eloitimer.pending` -> outbox
-  if (syncEnabled() && sync.year) currentYear = sync.year;
 
-  initControls();
-  setupSettingsModal();
+  on('settings-btn', 'click', openSettings);
+  on('settings-close', 'click', closeSettings);
+  on('rates-btn', 'click', openRatesModal);
+  on('share-btn', 'click', openShareModal);
+  on('export-btn', 'click', () => { closeSettings(); exportCsv(); });
+  on('reset-btn', 'click', () => { closeSettings(); openResetConfirm(); });
+  on('sync-status', 'click', openConflictModal);
+  on('conflict-close', 'click', closeConflictModal);
+  on('conflict-modal', 'close', () => setTimeout(() => {
+    // Le bouton qui avait ouvert la fenêtre a disparu avec le conflit.
+    if (document.activeElement === document.body && !focusKey('today-action')) focusTitle();
+  }, 0));
+  // Un clic sur le fond d'une fenêtre la ferme (Échap est géré par <dialog>).
+  DIALOGS.forEach((id) => on(id, 'click', (e) => { if (e.target === byId(id)) closeDialog(id); }));
   setupShareModal();
   setupConfirmModal();
   setupRatesModal();
   setupTimeModal();
-  setupConflictModal();
-  renderTabs();
+
+  renderRatesUi();
   renderContent();
-  focusTodayInput();
   setupSyncTriggers();
+  window.addEventListener('popstate', leaveRecap);
+  window.addEventListener('focus', refreshDay);
+  document.addEventListener('visibilitychange', refreshDay);
+  setInterval(refreshDay, 30000);
 
   if (syncEnabled()) {
-    renderSyncStatus();
     // L'UI s'affiche immédiatement depuis le local, puis UN SEUL cycle sérialisé
     // pousse l'outbox avant de lire/fusionner le distant. Plus de course push/pull.
-    syncNow().then(() => { focusTodayInput(); startPolling(); });
+    syncNow().then(startPolling);
   }
 })();
