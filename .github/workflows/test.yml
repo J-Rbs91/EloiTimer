@@ -34,6 +34,7 @@ jobs:
           node --check app.js
           node --check sw.js
           node --check sync-core.js
+          node --check view-model.js
 
       - name: Tests
         run: npm test

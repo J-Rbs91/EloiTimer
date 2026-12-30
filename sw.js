@@ -23,16 +23,17 @@
  * en attente (« waiting ») jusqu'à ce que la page demande explicitement à
  * l'activer (message SKIP_WAITING) — aucune saisie en cours n'est interrompue.
  */
-const CACHE = 'eloitimer-v30';
+const CACHE = 'eloitimer-v31';
 const CORE = './index.html';
 // Fichiers dont dépend le PREMIER RENDU : ils doivent impérativement être en
 // cache pour une ouverture fiable hors ligne.
-const CRITICAL = ['./index.html', './styles.css', './sync-core.js', './app.js'];
+const CRITICAL = ['./index.html', './styles.css', './sync-core.js', './view-model.js', './app.js'];
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './sync-core.js',
+  './view-model.js',
   './app.js',
   './manifest.webmanifest',
   './icons/favicon.svg',

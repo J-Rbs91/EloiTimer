@@ -8,8 +8,10 @@ automatique de la rémunération.
 
 ## Fonctionnalités
 
-- **12 onglets mensuels** (Janvier → Décembre) + un onglet **Récap mensuel**.
-- Pour chaque jour : **Date · Jour · Arrivée · Départ · Heures · Montant (€)**.
+- **Aujourd’hui d’abord** : arrivée et départ du jour en un bouton, avec
+  aperçu de l’heure comptée avant validation.
+- Un mois à la fois (**‹ ›**), les jours incomplets signalés, et un
+  **récapitulatif annuel**.
 - Calculs automatiques :
   - `Heures  = Départ − Arrivée` (gère le passage de minuit / service de nuit) ;
   - `Montant = Heures × taux horaire`.
@@ -109,6 +111,7 @@ python3 -m http.server 8000
 | `styles.css`       | Mise en page et thème                                |
 | `app.js`           | Calculs, rendu des tableaux, persistance et synchro  |
 | `sync-core.js`     | Fonctions pures partagées (calcul, fusion, migration)|
+| `view-model.js`    | Fonctions pures de l’écran (état du jour, aperçu)    |
 | `sw.js`            | Service worker *offline-first* (cache-first / SWR)   |
 | `apps-script/Code.gs` | Pont vers la feuille Google (écriture par champ)  |
 | `tests/`           | Tests Node des fonctions pures et scénarios serveur  |
